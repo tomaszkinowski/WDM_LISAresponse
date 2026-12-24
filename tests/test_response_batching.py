@@ -34,7 +34,7 @@ def stacked(wavelet_waveform):
 
 def test_a_single_source_has_no_batch_axis(response, wavelet_waveform):
     """Scalar angles and one waveform give a bare (Nt, Nf) grid per link."""
-    got = response(THETA, PHI, *wavelet_waveform)
+    got = response.response_ssb(THETA, PHI, *wavelet_waveform)
 
     assert got.shape == (response.num_links, response.Nt, response.Nf)
 
@@ -45,7 +45,7 @@ def test_a_stack_of_sky_positions_broadcasts_against_one_waveform(
     theta = jnp.linspace(0.3, 1.2, 5)
     phi = jnp.linspace(0.0, 2.0, 5)
 
-    got = response(theta, phi, *wavelet_waveform)
+    got = response.response_ssb(theta, phi, *wavelet_waveform)
 
     assert got.shape == (5, response.num_links, response.Nt, response.Nf)
 
@@ -53,7 +53,7 @@ def test_a_stack_of_sky_positions_broadcasts_against_one_waveform(
 def test_a_stack_of_waveforms_broadcasts_against_one_sky_position(
         response, stacked):
     """One sky position, many signals."""
-    got = response(THETA, PHI, *stacked)
+    got = response.response_ssb(THETA, PHI, *stacked)
 
     assert got.shape == (5, response.num_links, response.Nt, response.Nf)
 
@@ -63,7 +63,7 @@ def test_matched_stacks_pair_elementwise(response, stacked):
     theta = jnp.linspace(0.3, 1.2, 5)
     phi = jnp.linspace(0.0, 2.0, 5)
 
-    got = response(theta, phi, *stacked)
+    got = response.response_ssb(theta, phi, *stacked)
 
     assert got.shape == (5, response.num_links, response.Nt, response.Nf)
 
@@ -79,11 +79,11 @@ def test_each_broadcast_row_equals_the_standalone_call(response, stacked):
     phi = jnp.linspace(0.0, 2.0, 5)
     h_plus, h_cross = stacked
 
-    together = response(theta, phi, h_plus, h_cross)
+    together = response.response_ssb(theta, phi, h_plus, h_cross)
 
     for source in range(5):
-        alone = response(theta[source], phi[source],
-                         h_plus[source], h_cross[source])
+        alone = response.response_ssb(theta[source], phi[source],
+                                      h_plus[source], h_cross[source])
         assert np.allclose(together[source], alone, rtol=1e-13)
 
 
@@ -97,7 +97,7 @@ def test_a_multidimensional_batch_is_flattened_and_restored(
     theta = jnp.full((2, 3), THETA)
     phi = jnp.full((2, 3), PHI)
 
-    got = response(theta, phi, *wavelet_waveform)
+    got = response.response_ssb(theta, phi, *wavelet_waveform)
 
     assert got.shape == (2, 3, response.num_links,
                          response.Nt, response.Nf)
@@ -148,13 +148,16 @@ def test_selecting_a_link_matches_its_row_of_the_full_result(
 
     Equal to rounding rather than bit for bit: the landing-time interpolation
     is fused into the jitted response, and XLA compiles it differently for one
-    link than for six, which moves the last bit.
+    link than for six, which moves the last bit. Coefficients that cancel to
+    nearly zero are held to the size of the largest one.
     """
-    every = response(THETA, PHI, *wavelet_waveform)
+    every = response.response_ssb(THETA, PHI, *wavelet_waveform)
     one = response.one_arm_response(
         THETA, PHI, *wavelet_waveform, link=3)
 
-    assert np.allclose(np.asarray(every[3]), np.asarray(one), rtol=1e-14, atol=0)
+    peak = np.max(np.abs(one))
+    assert np.allclose(np.asarray(every[3]), np.asarray(one),
+                       rtol=1e-14, atol=1e-16 * peak)
 
 
 def test_the_link_axis_sits_after_the_batch_axes(response, stacked):
@@ -210,27 +213,26 @@ def test_a_waveform_of_the_wrong_shape_is_refused(response, wdm):
         response.one_arm_response(THETA, PHI, wrong, wrong)
 
 
-# -------------------------------------------------------------------- the call
+# --------------------------------------------------------------- the fast path
 
-def test_calling_the_response_is_the_default_path(
-        response, wavelet_waveform):
-    """``__call__`` is ``one_arm_response`` at its defaults.
+def test_the_fast_path_is_the_default_path(response, wavelet_waveform):
+    """``response_ssb`` is ``one_arm_response`` at its defaults.
 
-    It exists so a likelihood has one obvious entry point; if the two ever
-    diverge, the short path becomes a trap.
+    It is the entry point for a likelihood; if the two ever diverge, the short
+    path becomes a trap.
     """
     direct = response.one_arm_response(THETA, PHI, *wavelet_waveform)
-    called = response(THETA, PHI, *wavelet_waveform)
+    fast = response.response_ssb(THETA, PHI, *wavelet_waveform)
 
-    assert np.array_equal(np.asarray(direct), np.asarray(called))
+    assert np.array_equal(np.asarray(direct), np.asarray(fast))
 
 
 def test_the_response_is_linear_in_the_waveform(response, wavelet_waveform):
     """Scaling the wave scales the response."""
     h_plus, h_cross = wavelet_waveform
 
-    single = response(THETA, PHI, h_plus, h_cross)
-    scaled = response(THETA, PHI, 3.0 * h_plus, 3.0 * h_cross)
+    single = response.response_ssb(THETA, PHI, h_plus, h_cross)
+    scaled = response.response_ssb(THETA, PHI, 3.0 * h_plus, 3.0 * h_cross)
 
     assert np.allclose(scaled, 3.0 * single, rtol=1e-13)
 
@@ -239,6 +241,6 @@ def test_a_silent_waveform_gives_a_silent_response(response, wdm):
     """No wave in, no response out."""
     silence = jnp.zeros((wdm.Nt, wdm.Nf))
 
-    got = response(THETA, PHI, silence, silence)
+    got = response.response_ssb(THETA, PHI, silence, silence)
 
     assert np.array_equal(np.asarray(got), np.zeros_like(np.asarray(got)))

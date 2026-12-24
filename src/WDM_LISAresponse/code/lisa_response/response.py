@@ -5,13 +5,17 @@ import numpy as np
 
 from functools import partial
 
+from .geometry import build_link_geometry
 from .response_sub import (
     broadcast_sources,
-    build_link_geometry,
+    build_sky_basis,
+    build_zero_delay_weights,
+    compute_roemer_delay,
     finalise_response,
     one_arm_response_wdm,
-    one_arm_time_domain_blocked,
+    one_arm_response_wdm_first,
 )
+from .time_domain import one_arm_time_domain_blocked
 from ..utils.utils import (
     Link,
     resolve_link_selection,
@@ -74,8 +78,11 @@ class LISAresponse:
         Interpolation points tabulated across
         :math:`-\Delta T/2 \leq \delta \leq \Delta T/2`.
     filter_tables : jnp.ndarray
-        Time-delay filter tables, shape=(2, 2L+1, num_interp_points). Index 0
-        is :math:`T'_\ell(\delta)`, index 1 is :math:`T_\ell(\delta)`.
+        Time-delay filter tables, shape=(6, 2L+1, num_interp_points), in the
+        order of ``WDM``'s ``filter_functions``.
+    zero_delay_weights : jnp.ndarray
+        Weights of the lag sums behind the amplitude corrections, from
+        ``response_sub.build_zero_delay_weights``. Array shape=(2, 3, 2L+1).
     light_travel_time : jnp.ndarray
         :math:`\ell_{sr}(t_n)` per directed link, in seconds.
         Array shape=(num_links, Nt).
@@ -85,6 +92,9 @@ class LISAresponse:
     receiver_position : jnp.ndarray
         :math:`x_r(t_n)` at reception time, in metres.
         Array shape=(num_links, Nt, 3).
+    constellation_centre : jnp.ndarray
+        :math:`x_c(t_n)`, the mean position of the three spacecraft, in
+        metres. Array shape=(Nt, 3).
 
     Notes
     -----
@@ -263,10 +273,13 @@ class LISAresponse:
         self.wavelet_times = self.t0 + jnp.arange(self.Nt) * self.dT
         self.wavelet_freqs = jnp.arange(self.Nf) * self.dF
 
-        # Time-delay filter interpolants, shape (2, 2L+1, num_interp_points)
+        # Time-delay filter interpolants, shape (6, 2L+1, num_interp_points)
         self.filter_tables = self.wdm_class.build_time_delay_filter_interpolants(
             self.max_lag_L,
             self.num_interp_points,
+        )
+        self.zero_delay_weights = build_zero_delay_weights(
+            self.wdm_class, self.max_lag_L,
         )
 
     def setup_geometry(self) -> None:
@@ -281,11 +294,14 @@ class LISAresponse:
         - the link unit vector :math:`\hat{r}_{sr}(t_n)`;
         - the receiver position :math:`x_r(t_n)` at reception time.
 
+        The constellation centre :math:`x_c(t_n)` is stored alongside them. It
+        averages all three spacecraft, whichever links are selected.
+
         These depend on the orbits and the WDM tiling but not on the source
         sky position or the waveform, so they are built once and reused across
         every likelihood evaluation.
 
-        The solve itself lives in ``response_sub.build_link_geometry`` and runs
+        The solve itself lives in ``geometry.build_link_geometry`` and runs
         on the host in ``numpy``, since orbit providers cannot be traced. The
         results are moved to the device here, at the boundary.
 
@@ -320,6 +336,67 @@ class LISAresponse:
         self.light_travel_time = jnp.asarray(light_travel_time)
         self.link_direction = jnp.asarray(link_direction)
         self.receiver_position = jnp.asarray(receiver_position)
+        self.constellation_centre = self.compute_constellation_centre(
+            self.wavelet_times)
+
+    def compute_constellation_centre(self, times) -> jnp.ndarray:
+        r"""
+        Mean position of the three spacecraft.
+
+        Parameters
+        ----------
+        times : jnp.ndarray
+            Absolute times inside the orbits' span, in seconds. Array
+            shape=(num_times,).
+
+        Returns
+        -------
+        centre : jnp.ndarray
+            :math:`x_c(t)`, in metres. Array shape=(num_times, 3).
+        """
+        positions = self.orbits_class.compute_position(
+            np.asarray(times), sc=[1, 2, 3])
+        return jnp.asarray(np.mean(positions, axis=1))
+
+    def roemer_delay(self, theta, phi, times = None) -> tuple:
+        r"""
+        The Roemer delay a LISA-centric waveform is evaluated with.
+
+        A LISA-centric waveform is :math:`h_R(t)=h(t+\delta_R(t))`, where
+        :math:`h` is the waveform at the solar-system barycentre and
+
+        .. math::
+
+            \delta_R(t) = \hat{n}\cdot x_c(t)/c .
+
+        The response to ``frame="lisa"`` input assumes exactly this delay, so
+        generate the waveform with the values returned here. They depend on
+        the sky position: a LISA-centric waveform is only valid for the
+        ``theta`` and ``phi`` it was made with.
+
+        Parameters
+        ----------
+        theta, phi : jnp.ndarray or float
+            Source direction angles, in radians. Array shape=(...,).
+        times : None or jnp.ndarray
+            Absolute, uniformly spaced times, in seconds, at least three of
+            them. Array shape=(num_times,). Defaults to ``times``, the sample
+            grid of the response. Optional.
+
+        Returns
+        -------
+        delay : jnp.ndarray
+            :math:`\delta_R`, in seconds. Array shape=(..., num_times).
+        rate : jnp.ndarray
+            :math:`\dot{\delta}_R`, dimensionless. Same shape. The
+            frequencies of :math:`h_R` are those of :math:`h` times one plus
+            this.
+        """
+        times = self.times if times is None else jnp.asarray(times)
+        source_direction = build_sky_basis(theta, phi)[2]
+        delay = compute_roemer_delay(
+            source_direction, self.compute_constellation_centre(times))
+        return delay, jnp.gradient(delay, times[1] - times[0], axis=-1)
 
     def one_arm_response_time_domain(self,
                                      theta,
@@ -359,7 +436,7 @@ class LISAresponse:
         both formed from the positions the geometry solve produced rather than
         from an identity between them. The full statement of the model, and
         what that choice buys, is in
-        ``response_sub.one_arm_time_domain_chunk``. The result is a *time*, in
+        ``time_domain.one_arm_time_domain_chunk``. The result is a *time*, in
         seconds, not the optical path length :math:`c\,\delta\ell_{sr}`.
 
         This is the slow, reference path. It is the WDM path's yardstick, not
@@ -510,7 +587,9 @@ class LISAresponse:
                          h_cross,
                          in_domain : str = "wdm",
                          out_domain : str = "wdm",
-                         link = None):
+                         link = None,
+                         order : str = "first",
+                         frame : str = "ssb"):
         r"""
         Compute the one-arm response in the time-frequency domain.
 
@@ -536,10 +615,12 @@ class LISAresponse:
         ``response_sub.one_arm_response_wdm``. The result is a *time*, in
         seconds, not the optical path length.
 
-        Evaluating the sinc at the pixel's own centre frequency is the
-        local-delay approximation, which costs an L2 of order
-        :math:`10^{-4}` - the dominant error in this pipeline, and what
-        ``one_arm_response_time_domain`` exists to measure.
+        That is the zeroth-order model: it holds the detector factors constant
+        across each pixel and the delay constant across each row. The default,
+        ``order="first"``, follows all of them to first order, as stated in
+        ``response_sub.one_arm_response_wdm_first``.
+        ``one_arm_response_time_domain`` makes neither approximation, and is
+        the reference for both.
 
         Batching follows the WDM transform: leading axes are free and
         broadcast, with the array's own axes last. ``theta`` and ``phi``
@@ -572,6 +653,17 @@ class LISAresponse:
             ``link_convention``. A single ``Link(sender, receiver)`` or index
             drops the link axis from the result; a sequence of either keeps it.
             Optional.
+        order : str
+            ``"first"`` or ``"zeroth"``, the order to which the delay and the
+            detector factors are followed across a pixel. Optional.
+        frame : str
+            What the waveforms are functions of. ``"ssb"`` is time at the
+            solar-system barycentre. ``"lisa"`` is time at the constellation
+            centre: the input is :math:`h(t+\delta_R(t))`, with
+            :math:`\delta_R` from ``roemer_delay`` at the same ``theta`` and
+            ``phi``. The response is the same physical quantity either way,
+            and more accurate from ``"lisa"``. Nothing in the coefficients
+            identifies the frame, so a wrong label is not detected. Optional.
 
         Returns
         -------
@@ -598,6 +690,12 @@ class LISAresponse:
         assert out_domain in ("time", "wdm"), \
                     f"out_domain must be 'time' or 'wdm', got {out_domain!r}."
 
+        assert order in ("first", "zeroth"), \
+                    f"order must be 'first' or 'zeroth', got {order!r}."
+
+        assert frame in ("ssb", "lisa"), \
+                    f"frame must be 'ssb' or 'lisa', got {frame!r}."
+
         link_indices, drop_link_axis = resolve_link_selection(
             link, self.link_convention,
         )
@@ -610,9 +708,7 @@ class LISAresponse:
             )
         )
 
-        response = one_arm_response_wdm(
-            self.wdm_class,
-            self.filter_tables,
+        sources_and_geometry = (
             wavelet_plus,
             wavelet_cross,
             theta,
@@ -621,7 +717,18 @@ class LISAresponse:
             self.link_direction[indices],
             self.receiver_position[indices],
             self.wavelet_freqs,
+            self.constellation_centre if frame == "lisa" else None,
         )
+
+        if order == "first":
+            response = one_arm_response_wdm_first(
+                self.wdm_class, self.filter_tables, self.zero_delay_weights,
+                *sources_and_geometry,
+            )
+        else:
+            response = one_arm_response_wdm(
+                self.wdm_class, self.filter_tables, *sources_and_geometry,
+            )
 
         return finalise_response(
             self.wdm_class, response, "wdm", out_domain,
@@ -664,32 +771,21 @@ class LISAresponse:
 
         return "\n".join(lines)
     
-    def __call__(self,
-                 theta,
-                 phi,
-                 h_plus,
-                 h_cross) -> jnp.ndarray:
+    def response_ssb(self, theta, phi, h_plus, h_cross) -> jnp.ndarray:
         r"""
-        Compute the wavelet-domain response for all links.
+        First-order wavelet response of every link to a waveform given at the
+        solar-system barycentre.
 
-        The shortest path through the class, and the one a likelihood should
-        use: wavelet coefficients in, wavelet coefficients out, every link in
-        ``link_convention``, no domain conversion at either end. It is
-        ``one_arm_response`` at its defaults, which is to say the whole
-        calculation is one jitted call per link with nothing on the host.
+        The shortest path through the class, for a likelihood: wavelet
+        coefficients in, wavelet coefficients out, every link in
+        ``link_convention``, no domain conversion at either end.
 
         Parameters
         ----------
-        theta : jnp.ndarray or float
-            Polar angle of the source direction, in radians.
-            Array shape=(...,).
-        phi : jnp.ndarray or float
-            Azimuthal angle of the source direction, in radians.
-            Array shape=(...,).
-        h_plus : jnp.ndarray
-            Wavelet coefficients of :math:`h_+`. Array shape=(..., Nt, Nf).
-        h_cross : jnp.ndarray
-            Wavelet coefficients of :math:`h_\times`.
+        theta, phi : jnp.ndarray or float
+            Source direction angles, in radians. Array shape=(...,).
+        h_plus, h_cross : jnp.ndarray
+            Wavelet coefficients of :math:`h_+(t)` and :math:`h_\times(t)`.
             Array shape=(..., Nt, Nf).
 
         Returns
@@ -698,6 +794,15 @@ class LISAresponse:
             Link delay fluctuations, in seconds, as wavelet coefficients.
             Array shape=(..., num_links, Nt, Nf).
         """
-        return self.one_arm_response(theta, phi, h_plus, h_cross)
+        return self.one_arm_response(theta, phi, h_plus, h_cross, frame="ssb")
 
-    
+    def response_lisa(self, theta, phi, h_plus, h_cross) -> jnp.ndarray:
+        r"""
+        First-order wavelet response of every link to a LISA-centric waveform.
+
+        ``response_ssb`` for coefficients of :math:`h_{+,\times}(t+\delta_R(t))`
+        instead, with :math:`\delta_R` from ``roemer_delay`` at the same
+        ``theta`` and ``phi``. The parameters and the result are otherwise the
+        same.
+        """
+        return self.one_arm_response(theta, phi, h_plus, h_cross, frame="lisa")

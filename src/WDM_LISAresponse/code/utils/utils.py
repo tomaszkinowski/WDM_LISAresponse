@@ -4,8 +4,9 @@ Utility functions for WDM_LISAresponse.
 Everything here is support machinery rather than physics: padding and cutting,
 mismatch, argument resolution for the response API, generic interpolation on a
 uniform grid, and the memory budgeting that decides how the response blocks
-its work. The response model itself - the link geometry, the sky basis and the
-one-arm kernel - lives in ``lisa_response.response_sub``.
+its work. The response model itself lives in ``lisa_response``: the link
+geometry in ``geometry``, the sky basis and the wavelet response in
+``response_sub``, and the time-domain reference in ``time_domain``.
 
 Padding is a property of the grid a record will be analysed on rather than of
 the waveform, so it lives here and not in ``waveforms``, and it applies just

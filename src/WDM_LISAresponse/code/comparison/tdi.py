@@ -42,7 +42,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from ..lisa_response.response_sub import LTT_NUM_ITERATIONS, solve_light_travel_time
+from ..lisa_response.geometry import LTT_NUM_ITERATIONS, solve_light_travel_time
 from ..utils.utils import Link, resolve_link_index
 
 
@@ -285,7 +285,7 @@ class TDIgen2:
         ----------
         link_wavelets : jnp.ndarray
             Link delay fluctuations as wavelet coefficients, exactly as
-            ``LISAresponse.__call__`` returns them. Array
+            ``LISAresponse.response_ssb`` returns them. Array
             shape=(num_links, Nt, Nf).
 
         Returns

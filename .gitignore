@@ -49,6 +49,7 @@ examples/exact_shift_results/
 
 # Figures. Notebooks write plots beside themselves and none of them belong in
 # the history; the logo is the one tracked image.
+plotting/cache/
 *.png
 *.pdf
 *.svg

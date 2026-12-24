@@ -1,34 +1,21 @@
 r"""Support routines for the LISA response.
 
-The module has two halves, split by what they depend on and therefore by
-whether they can be traced.
-
-The *geometry* half builds the sky-independent link quantities - the
-light-travel time :math:`\ell_{sr}`, the link unit vector :math:`\hat{r}_{sr}`
-and the receiver position :math:`x_r`. These depend on the orbits and the time
-grid but not on the source sky position or the waveform, so they are
-precomputed once and reused across every likelihood evaluation. They run on the
-host in ``numpy``: orbit providers evaluate SciPy splines
-(``InterpolatedOrbits``) or plain ``numpy`` (``EqualArmlengthOrbits``), so
-``compute_position`` cannot be traced and this stage can never run under
-``jit``. The results are converted to ``jnp`` at the boundary by the caller, so
-the apply stage receives device arrays.
-
-The *apply* half is pure ``jnp`` and traces cleanly. It is written as small
+Everything here is pure ``jnp`` and traces cleanly. It is written as small
 named steps - the source basis, the antenna-pattern factors, the angular
-geometry of each path, the detector amplitudes, the batched shift, the domain
-conversion - composed by two jitted entry points, ``one_arm_time_domain_chunk``
-and ``one_arm_response_wdm``. Only those two carry ``@jax.jit``: the steps are
-plain functions, so XLA inlines them into the caller and fuses across the
-boundaries. Splitting the work this way is therefore free, and it is what lets
-``response.py`` read as a sequence of named physical operations while the
-detail stays findable here.
+geometry, the detector amplitudes, the batched shift, the domain conversion -
+composed by jitted entry points: ``one_arm_response_wdm``, and for the
+first-order response ``zero_delay_sums`` and ``prepare_first_order_links``.
+Only those carry ``@jax.jit``: the other steps are plain functions, so XLA
+inlines them into the caller and fuses across the boundaries. Splitting the
+work this way is therefore free, and it is what lets ``response.py`` read as a
+sequence of named physical operations while the detail stays findable here.
 
 Following the rule documented on :class:`LISAresponse`, every one of these
 takes its arrays as explicit arguments rather than reading them off ``self``.
 Machinery that describes no part of the response - resolving the ``link``
 selector, interpolating a uniformly sampled series and budgeting memory -
-lives in ``utils.utils`` instead.
+lives in ``utils.utils`` instead. The orbit geometry these start from is in
+``geometry``, and the time-domain reference in ``time_domain``.
 """
 
 from fractions import Fraction
@@ -39,246 +26,14 @@ import jax.numpy as jnp
 import numpy as np
 
 from lisaconstants import c
+from WDM.code.time_delay_filters.filters import filter_functions
 
-from ..utils.utils import interpolate_uniform_grid
-
-
-#: Fixed-point iterations used to solve the retarded light-travel time. The
-#: solve stalls at ~5e-11 s after the second sweep, so a fourth buys nothing -
-#: see the convergence note in ``solve_light_travel_time``.
-LTT_NUM_ITERATIONS = 3
 
 #: Rows in the stencil, and the Taylor order, of ``evaluate_at_landing_times``.
 #: The geometry turns by omega delta ~ 1e-4 over a delay, so order six leaves
 #: below 1e-30; it is set by the tests' faster series (one cycle per 50 rows).
 LANDING_NUM_TAPS = 12
 LANDING_TAYLOR_ORDER = 6
-
-
-def solve_light_travel_time(times,
-                            sender : int,
-                            receiver : int,
-                            orbits,
-                            x_r : np.ndarray = None,
-                            x_s : np.ndarray = None,
-                            num_iterations : int = LTT_NUM_ITERATIONS):
-    r"""
-    Solve the retarded light-travel time for one directed link.
-
-    The receiver is held at reception time :math:`t`, and the sender is
-    iterated back along its own worldline until it is consistent with the
-    delay,
-
-    .. math::
-
-        \ell_{sr}(t) = \frac{1}{c}
-            \left| x_r(t) - x_s\big(t - \ell_{sr}(t)\big) \right| .
-
-    The fixed point is seeded with the instantaneous separation and swept
-    ``num_iterations`` times. The first sweep gains about four decimal digits,
-    because a spacecraft moves by :math:`\sim 10^{-4}` of an arm length in one
-    light-crossing time. The second reaches a floor of :math:`\sim 5\times
-    10^{-11}` s (about 1.4 cm), set by the interpolation error of the orbit
-    provider itself, and further sweeps do not improve on it: the iteration
-    settles into a period-2 cycle of that amplitude rather than converging to
-    machine precision, which for an 8.3 s light time would be
-    :math:`\sim 2\times 10^{-15}` s.
-
-    Measured against a 12-sweep reference at seven epochs spanning the 8.83 yr
-    of ``esa-trailing-orbits.h5``: one sweep leaves :math:`7\times 10^{-8}` s,
-    two leave :math:`5\times 10^{-11}` s, three are exact to the reference in
-    some cases and at the same floor in others. The default of three keeps one
-    sweep of margin over the floor. For scale, :math:`5\times 10^{-11}` s is
-    :math:`1.5\times 10^{-12}` rad of phase at 5 mHz.
-
-    This is the flat-spacetime delay, with no solar Shapiro term. That is a
-    deliberate choice about self-consistency rather than an omission. The
-    response is a flat-spacetime plane-wave calculation from end to end: the
-    link direction is the straight-line :math:`\hat{r}_{sr}`, and the retarded
-    wave phase is :math:`\xi = t - \hat{\Omega}\cdot x/c` along that straight
-    line. Adding a curved-spacetime correction to :math:`\ell_{sr}` alone,
-    while every other quantity stays flat, breaks the exact relation
-    :math:`x_r - x_s = c\,\ell_{sr}\hat{r}_{sr}` that the rest of the geometry
-    relies on - the two ways of forming the emission phase then disagree by
-    :math:`\Delta_{\mathrm{Sh}}(\hat{\Omega}\cdot\hat{r}_{sr})`, measured at
-    :math:`3.4\times10^{-9}` s. The correction is worth 49 m of light time, so
-    dropping it leaves that much disagreement with
-    ``lisaorbits.compute_ltt``, which reports a Shapiro-inclusive delay. Both
-    numbers are far below the :math:`10^{-4}` local-delay error that dominates
-    this pipeline, so the consistent choice is the better one.
-
-    Parameters
-    ----------
-    times : np.ndarray
-        Reception times, in seconds. Array shape=(Nt,).
-    sender : int
-        Sending spacecraft index, :math:`s`.
-    receiver : int
-        Receiving spacecraft index, :math:`r`.
-    orbits : lisaorbits.Orbits
-        Orbit provider exposing ``compute_position(t, sc=[...])``.
-    x_r : np.ndarray
-        Receiver positions at reception time, in metres, shape=(Nt, 3). Pass
-        this when it has already been evaluated on the shared reception grid
-        to avoid a redundant spline call. Optional.
-    x_s : np.ndarray
-        Sender positions at reception time, in metres, shape=(Nt, 3), used
-        only to seed the iteration. Optional.
-    num_iterations : int
-        Number of fixed-point sweeps. Optional.
-
-    Returns
-    -------
-    x_s : np.ndarray
-        Sender positions at emission time :math:`t - \ell_{sr}`, in metres.
-        Array shape=(Nt, 3).
-    x_r : np.ndarray
-        Receiver positions at reception time, in metres. Array shape=(Nt, 3).
-    ltt : np.ndarray
-        Light-travel times :math:`\ell_{sr}(t)`, in seconds.
-        Array shape=(Nt,).
-    """
-    times = np.asarray(times, dtype=float)
-
-    if x_r is None:
-        x_r = orbits.compute_position(times, sc=[receiver])[:, 0, :]
-    if x_s is None:
-        x_s = orbits.compute_position(times, sc=[sender])[:, 0, :]
-
-    ltt = np.linalg.norm(x_r - x_s, axis=1) / c
-
-    for _ in range(int(num_iterations)):
-        x_s = orbits.compute_position(times - ltt, sc=[sender])[:, 0, :]
-        ltt = np.linalg.norm(x_r - x_s, axis=1) / c
-
-    return x_s, x_r, ltt
-
-
-def link_direction(x_s : np.ndarray, x_r : np.ndarray) -> np.ndarray:
-    r"""
-    Compute the directed link unit vector.
-
-    .. math::
-
-        \hat{r}_{sr}(t) = \frac{x_r(t) - x_s(t-\ell_{sr})}
-                               {\left| x_r(t) - x_s(t-\ell_{sr}) \right|}
-
-    Parameters
-    ----------
-    x_s : np.ndarray
-        Sender positions at emission time, in metres. Array shape=(Nt, 3).
-    x_r : np.ndarray
-        Receiver positions at reception time, in metres. Array shape=(Nt, 3).
-
-    Returns
-    -------
-    r_hat : np.ndarray
-        Unit vectors pointing from sender to receiver. Array shape=(Nt, 3).
-    """
-    separation = x_r - x_s
-    return separation / np.linalg.norm(separation, axis=1)[:, np.newaxis]
-
-
-def build_link_geometry(times,
-                        orbits,
-                        links,
-                        num_iterations : int = LTT_NUM_ITERATIONS,
-                        return_sender_position : bool = False):
-    r"""
-    Build the sky-independent geometry for every directed link.
-
-    All links share the same reception-time grid, so the positions of all
-    three spacecraft at those times are obtained in a single batched
-    ``compute_position`` call and reused as both the receiver positions and
-    the iteration seeds. Only the retarded sender lookups, which query a
-    different time grid per link, are evaluated link by link. That is
-    ``1 + n_links * num_iterations`` spline evaluations rather than
-    ``n_links * (2 + num_iterations)``.
-
-    Peak memory is dominated by the output arrays and scales as
-    :math:`56 \, n_{\mathrm{links}} N_t` bytes, or :math:`80 \,
-    n_{\mathrm{links}} N_t` when the sender position is asked for: roughly
-    2 MB for :math:`N_t = 6\times10^3`, and 170 MB for :math:`N_t =
-    4\times10^5`. Nothing here allocates a temporary larger than a single
-    output array, so the peak is set by ``Nt`` alone; if that ever becomes the
-    binding constraint, ``Nf`` is the knob, since :math:`N_t = N/N_f`.
-
-    Parameters
-    ----------
-    times : np.ndarray
-        Reception times, in seconds. For the WDM response these are the
-        wavelet centre times :math:`t_n = t_0 + n \Delta T`, not the
-        :math:`N` sample times. Array shape=(Nt,).
-    orbits : lisaorbits.Orbits
-        Orbit provider exposing ``compute_position(t, sc=[...])``.
-    links : tuple
-        Directed links as ``(sender, receiver)`` spacecraft index pairs. The
-        given order indexes axis 0 of every returned array.
-    num_iterations : int
-        Number of fixed-point sweeps per link. Optional.
-    return_sender_position : bool
-        Also return the sender position at emission time. The solve computes
-        it either way, so this only decides whether it is kept; it costs
-        :math:`24 \, n_{\mathrm{links}} N_t` bytes and no extra orbit
-        evaluations. The wavelet path does not need it; the time-domain path
-        uses it to form the retarded phase at emission directly. Optional.
-
-    Returns
-    -------
-    light_travel_time : np.ndarray
-        Light-travel times :math:`\ell_{sr}(t_n)`, in seconds.
-        Array shape=(n_links, Nt).
-    link_direction : np.ndarray
-        Unit vectors :math:`\hat{r}_{sr}(t_n)`. Array shape=(n_links, Nt, 3).
-    receiver_position : np.ndarray
-        Receiver positions :math:`x_r(t_n)` at reception time, in metres.
-        Array shape=(n_links, Nt, 3).
-    sender_position : np.ndarray
-        Sender positions :math:`x_s(t_n - \ell_{sr})` at emission time, in
-        metres. Returned only when ``return_sender_position`` is set.
-        Array shape=(n_links, Nt, 3).
-    """
-    times = np.asarray(times, dtype=float)
-    links = tuple((int(sender), int(receiver)) for sender, receiver in links)
-
-    num_times = times.size
-    num_links = len(links)
-
-    # One batched call on the shared reception grid covers every receiver and
-    # seeds every sender. Axis 1 of the result indexes spacecraft.
-    spacecraft = sorted({sc for link in links for sc in link})
-    row_of = {sc: row for row, sc in enumerate(spacecraft)}
-    positions = orbits.compute_position(times, sc=spacecraft)
-
-    out_ltt = np.empty((num_links, num_times), dtype=float)
-    out_direction = np.empty((num_links, num_times, 3), dtype=float)
-    out_receiver = np.empty((num_links, num_times, 3), dtype=float)
-    out_sender = (
-        np.empty((num_links, num_times, 3), dtype=float)
-        if return_sender_position else None
-    )
-
-    for index, (sender, receiver) in enumerate(links):
-        x_s, x_r, ltt = solve_light_travel_time(
-            times,
-            sender,
-            receiver,
-            orbits,
-            x_r=positions[:, row_of[receiver], :],
-            x_s=positions[:, row_of[sender], :],
-            num_iterations=num_iterations,
-        )
-
-        out_ltt[index] = ltt
-        out_direction[index] = link_direction(x_s, x_r)
-        out_receiver[index] = x_r
-        if return_sender_position:
-            out_sender[index] = x_s
-
-    if return_sender_position:
-        return out_ltt, out_direction, out_receiver, out_sender
-
-    return out_ltt, out_direction, out_receiver
 
 
 def build_sky_basis(theta, phi):
@@ -426,91 +181,6 @@ def resolve_domain(wdm_class, array, from_domain : str, to_domain : str):
             else wdm_class.idwt(array))
 
 
-def compute_angular_geometry_td(theta,
-                                phi,
-                                light_travel_time,
-                                link_direction,
-                                receiver_position,
-                                sender_position,
-                                reception_times):
-    r"""
-    Sky-dependent quantities for the time-domain response.
-
-    Everything the quadrature needs from the source direction: the antenna
-    response, the two ends of the retarded-phase window, and the projection of
-    the propagation direction on the link.
-
-    The window runs between the retarded wave phase at emission and at
-    reception,
-
-    .. math::
-
-        \xi_r = t - \hat{\Omega}\cdot x_r(t)/c , \qquad
-        \xi_s = t - \ell_{sr}(t)
-                  - \hat{\Omega}\cdot x_s(t-\ell_{sr})/c ,
-
-    both formed from the positions the geometry solve produced. A test comparing the two routes must scale its tolerance with
-    :math:`t_0` rather than fix it.
-
-    Parameters
-    ----------
-    theta, phi : jnp.ndarray
-        Source direction angles, in radians. Array shape=(batch,). The sky
-        basis is built here rather than passed in: it is angular geometry, and
-        nothing outside this function needs it.
-    light_travel_time : jnp.ndarray
-        :math:`\ell_{sr}`, in seconds. Array shape=(num_links, chunk).
-    link_direction : jnp.ndarray
-        :math:`\hat{r}_{sr}`. Array shape=(num_links, chunk, 3).
-    receiver_position : jnp.ndarray
-        :math:`x_r`, in metres. Array shape=(num_links, chunk, 3).
-    sender_position : jnp.ndarray
-        :math:`x_s` at emission, in metres. Array shape=(num_links, chunk, 3).
-    reception_times : jnp.ndarray
-        Reception times, as offsets from waveform sample zero, in seconds.
-        Array shape=(chunk,).
-
-    Returns
-    -------
-    projection_plus, projection_cross : jnp.ndarray
-        Antenna-pattern factors. Array shape=(batch, num_links, chunk).
-    xi_receive : jnp.ndarray
-        Retarded phase at reception, :math:`\xi_r`, in seconds. Same shape.
-    tau : jnp.ndarray
-        Effective light travel time :math:`\tau_{sr} = \xi_r - \xi_s`, in
-        seconds. Same shape.
-    omega_dot_direction : jnp.ndarray
-        :math:`\hat{\Omega}\cdot\hat{r}_{sr}`, which sets the response
-        prefactor. Same shape.
-    """
-    u, v, n = build_sky_basis(theta, phi)
-    propagation_direction = -n
-
-    projection_plus, projection_cross = antenna_pattern_factors(
-        link_direction, u, v,
-    )
-
-    # (batch, num_links, chunk) from (batch, 3) against (num_links, chunk, 3).
-    omega_dot_direction = jnp.tensordot(
-        propagation_direction, link_direction, axes=([-1], [-1]),
-    )
-    omega_dot_receiver = jnp.tensordot(
-        propagation_direction, receiver_position / c, axes=([-1], [-1]),
-    )
-    omega_dot_sender = jnp.tensordot(
-        propagation_direction, sender_position / c, axes=([-1], [-1]),
-    )
-
-    xi_receive = reception_times - omega_dot_receiver
-
-    # tau = xi_receive - xi_emit, with the reception time cancelled
-    # analytically rather than in floating point.
-    tau = light_travel_time + omega_dot_sender - omega_dot_receiver
-
-    return (projection_plus, projection_cross, xi_receive,
-            tau, omega_dot_direction)
-
-
 def compute_angular_geometry_wdm(theta,
                                  phi,
                                  light_travel_time,
@@ -607,6 +277,31 @@ def compute_time_shifts(source_direction, receiver_position, tau):
     return jnp.tensordot(
         source_direction / c, receiver_position, axes=([-1], [-1]),
     ) - 0.5 * tau
+
+
+def compute_roemer_delay(source_direction, constellation_centre):
+    r"""
+    Roemer delay of the constellation centre.
+
+    .. math::
+
+        \delta_R(t) = \hat{n}\cdot x_c(t)/c
+
+    Parameters
+    ----------
+    source_direction : jnp.ndarray
+        :math:`\hat{n}`. Array shape=(..., 3).
+    constellation_centre : jnp.ndarray
+        :math:`x_c(t)`, in metres. Array shape=(num_times, 3).
+
+    Returns
+    -------
+    delay : jnp.ndarray
+        :math:`\delta_R`, in seconds. Array shape=(..., num_times).
+    """
+    return jnp.tensordot(
+        source_direction / c, constellation_centre, axes=([-1], [-1]),
+    )
 
 
 def evaluate_at_landing_times(row_values, time_shift, row_spacing):
@@ -766,15 +461,221 @@ def compute_detector_amplitudes(light_travel_time,
             scale * projection_cross[..., jnp.newaxis] * transfer)
 
 
+def build_zero_delay_weights(wdm_class, max_lag_L : int):
+    r"""
+    Weights of the two lag sums in ``zero_delay_sums``.
+
+    Between atoms :math:`(n,m)` and :math:`(n',m')`, with :math:`l=n-n'` and
+    :math:`\sigma=m'-m`, the sums need the overlaps
+
+    .. math::
+
+        P = \int\mathrm{d}t\,(t-t_{n'})\,g_{nm}(t)\,g_{n'm'}(t) , \qquad
+        R = \int\mathrm{d}f\,(|f|-f_{m'})\,
+            \tilde{g}_{nm}(f)\,\tilde{g}^*_{n'm'}(f) .
+
+    In terms of the filters of ``WDM``'s ``filter_functions``, evaluated at
+    :math:`x=l`, they are
+
+    .. math::
+
+        P = -\frac{\sigma\Delta T}{2\pi}\,Q(l)\,\mathrm{Im}\,S , \qquad
+        R = \frac{\Delta F}{\pi}\,\frac{\mathrm{d}F}{\mathrm{d}x}(l)\,
+            \mathrm{Im}\,S , \qquad
+        S = C_{nm}C^*_{n'm'}\,e^{i\pi(m'-\sigma/2)l} ,
+
+    with :math:`F=T` for :math:`\sigma=0` and :math:`F=T'` for
+    :math:`\sigma=\pm1`. Terms in :math:`T` and :math:`T'` themselves multiply
+    :math:`\mathrm{Re}\,S`, and vanish because the basis is orthonormal.
+
+    :math:`\mathrm{Im}\,S` is a sign depending on :math:`l` and
+    :math:`\sigma`, included here, times one that alternates along the output
+    rows and bands, applied in ``zero_delay_sums``.
+
+    Parameters
+    ----------
+    wdm_class : WDM.WDM_transform
+        The transform supplying ``d``, ``A_frac``, ``dT`` and ``dF``.
+    max_lag_L : int
+        Maximum retained wavelet time-pixel lag, :math:`L`.
+
+    Returns
+    -------
+    weights : jnp.ndarray
+        Array shape=(2, 3, 2L+1), indexed by sum (:math:`P` in seconds, then
+        :math:`R` in hertz), :math:`\sigma+1` and :math:`l+L`.
+    """
+    lags = np.arange(-max_lag_L, max_lag_L + 1)
+    _, _, dTp, dT, Q, _ = np.asarray(filter_functions(
+        lags.astype(float), wdm_class.d, wdm_class.A_frac))
+
+    # cos(pi l/2) and sin(pi l/2), exactly
+    cos_l = np.array([1., 0., -1., 0.])[lags % 4]
+    sin_l = np.array([0., 1., 0., -1.])[lags % 4]
+
+    weights = np.zeros((2, 3, lags.size))
+    for sigma in (-1, 1):
+        phase = cos_l - sigma*sin_l
+        weights[0, sigma + 1] = -sigma*wdm_class.dT/(2.*np.pi) * Q*phase
+        weights[1, sigma + 1] = wdm_class.dF/np.pi * dTp*phase
+    weights[1, 1] = wdm_class.dF/np.pi * dT*(lags % 2)
+    return jnp.asarray(weights)
+
+
+@jax.jit
+def zero_delay_sums(weights, wavelet_coefficients):
+    r"""
+    Coefficients of a waveform measured from the centre of each pixel.
+
+    For the waveform :math:`h(t)=\sum_{nm}w_{nm}g_{nm}(t)` these are
+
+    .. math::
+
+        w^{t}_{n'm'} = \int\mathrm{d}t\,(t-t_{n'})\,h(t)\,g_{n'm'}(t) , \qquad
+        w^{f}_{n'm'} = \int\mathrm{d}f\,(|f|-f_{m'})\,
+            \tilde{h}(f)\,\tilde{g}^*_{n'm'}(f) ,
+
+    each as a sum over the lags :math:`l` and :math:`\sigma` of
+    ``build_zero_delay_weights``, reading the input at
+    :math:`(n'+l,m'-\sigma)`. They multiply the time and frequency derivatives
+    of the detector amplitudes, and depend on no detector quantity.
+
+    Reads beyond the ends of the grid wrap around periodically, as in
+    ``wdm_class.apply_variable_time_shift``. The overlaps are those of the
+    atoms with :math:`m,m'\neq0`, so elements that touch :math:`m=0` are not
+    reliable.
+
+    Parameters
+    ----------
+    weights : jnp.ndarray
+        From ``build_zero_delay_weights``. Array shape=(2, 3, 2L+1).
+    wavelet_coefficients : jnp.ndarray
+        Coefficients of one polarisation. Array shape=(Nt, Nf).
+
+    Returns
+    -------
+    time_offset, freq_offset : jnp.ndarray
+        :math:`w^{t}`, in seconds times the input's units, and :math:`w^{f}`,
+        in hertz times them. Array shape=(Nt, Nf) each.
+    """
+    max_lag_L = (weights.shape[-1] - 1)//2
+    num_times, num_freqs = wavelet_coefficients.shape
+
+    # (-1)^n' and (-1)^m'
+    sign_n = jnp.where(jnp.arange(num_times) % 2 == 0, 1., -1.)[:, jnp.newaxis]
+    sign_m = jnp.where(jnp.arange(num_freqs) % 2 == 0, 1., -1.)[jnp.newaxis, :]
+
+    # cyclic extension by L rows and one column, so each read is a slice
+    extended = jnp.concatenate([wavelet_coefficients[-max_lag_L:],
+                                wavelet_coefficients,
+                                wavelet_coefficients[:max_lag_L]], axis=0)
+    extended = jnp.concatenate([extended[:, -1:], extended, extended[:, :1]],
+                               axis=1)
+
+    def shifted_input(l, sigma):
+        return extended[max_lag_L + l:max_lag_L + l + num_times,
+                        1 - sigma:1 - sigma + num_freqs]
+
+    # The alternating signs depend only on the parity of l and on whether
+    # sigma is zero, so they are applied once to each partial sum.
+    time_even, time_odd, freq_even, freq_odd, freq_same = 0., 0., 0., 0., 0.
+    for l in range(max_lag_L, -max_lag_L - 1, -1):
+        i = l + max_lag_L
+        below, above = shifted_input(l, 1), shifted_input(l, -1)
+        time_term = weights[0, 2, i]*below + weights[0, 0, i]*above
+        freq_term = weights[1, 2, i]*below + weights[1, 0, i]*above
+        if l % 2 == 0:
+            time_even, freq_even = time_even + time_term, freq_even + freq_term
+        else:
+            time_odd, freq_odd = time_odd + time_term, freq_odd + freq_term
+            freq_same = freq_same + weights[1, 1, i]*shifted_input(l, 0)
+
+    return (sign_m*(sign_n*time_even + time_odd),
+            sign_m*(sign_n*freq_even + freq_odd) + sign_n*freq_same)
+
+
+def compute_corrected_link_grids(landed,
+                                 row_spacing,
+                                 wavelet_freqs,
+                                 plus,
+                                 cross):
+    r"""
+    Unshifted link coefficients, to first order in the detector amplitudes.
+
+    An amplitude :math:`A(t,f)` that varies across a pixel is expanded about
+    the pixel's centre, which gives each polarisation
+
+    .. math::
+
+        A_{nm}\,w_{nm} + \partial_t A_{nm}\,w^{t}_{nm}
+            + \partial_f A_{nm}\,w^{f}_{nm} ,
+
+    with :math:`w^{t}` and :math:`w^{f}` from ``zero_delay_sums`` and
+    :math:`A=\tfrac12\ell_{sr}F\,\mathrm{sinc}(f\tau_{sr})` as in
+    ``compute_detector_amplitudes``. The time derivative is taken along the
+    rows of the landed quantities. The two polarisations are summed.
+
+    Parameters
+    ----------
+    landed : tuple of jnp.ndarray
+        :math:`\ell_{sr}`, :math:`F^+`, :math:`F^\times` and
+        :math:`\tau_{sr}` at the landing times, each of
+        shape=(batch, num_links, Nt).
+    row_spacing : float
+        :math:`\Delta T`, in seconds.
+    wavelet_freqs : jnp.ndarray
+        Pixel centre frequencies :math:`f_m`, in hertz. Array shape=(Nf,).
+    plus, cross : tuple of jnp.ndarray
+        :math:`w`, :math:`w^{t}` and :math:`w^{f}` of each polarisation, each
+        of shape=(batch, Nt, Nf).
+
+    Returns
+    -------
+    unshifted : jnp.ndarray
+        Array shape=(batch, num_links, Nt, Nf).
+    """
+    light_travel_time, projection_plus, projection_cross, tau = landed
+    scale_plus = 0.5 * light_travel_time * projection_plus
+    scale_cross = 0.5 * light_travel_time * projection_cross
+
+    def per_pixel(rows):
+        return rows[..., jnp.newaxis]
+
+    def rate(rows):
+        return per_pixel(jnp.gradient(rows, row_spacing, axis=-1))
+
+    def polarisation_sum(row_plus, row_cross, k):
+        return (row_plus * plus[k][:, jnp.newaxis]
+                + row_cross * cross[k][:, jnp.newaxis])
+
+    # sinc(x) and its derivative (cos(pi x) - sinc(x))/x, which is 0 at x = 0
+    x = per_pixel(tau) * wavelet_freqs
+    transfer = jnp.sinc(x)
+    slope = jnp.where(x == 0., 0., (jnp.cos(jnp.pi*x) - transfer)
+                      / jnp.where(x == 0., 1., x))
+
+    row_plus, row_cross = per_pixel(scale_plus), per_pixel(scale_cross)
+    constant = (polarisation_sum(row_plus, row_cross, 0)
+                + polarisation_sum(rate(scale_plus), rate(scale_cross), 1))
+    sloped = (wavelet_freqs * rate(tau) * polarisation_sum(row_plus, row_cross, 1)
+              + per_pixel(tau) * polarisation_sum(row_plus, row_cross, 2))
+
+    return transfer * constant + slope * sloped
+
+
 def apply_batch_shift(wdm_class,
                       filter_tables,
                       wavelet_coefficients,
-                      time_shift):
+                      time_shift,
+                      delay_rate = None):
     r"""
     Apply a per-link variable time shift to a batch of coefficient grids.
 
-    ``wdm_class.apply_variable_time_shift`` takes one :math:`(N_t, N_f)` grid
-    and one :math:`(N_t,)` delay, so the source and link axes are flattened
+    With ``delay_rate`` given the shift is
+    ``wdm_class.apply_variable_time_shift_first``, which follows the delay to
+    first order across each row; without it,
+    ``wdm_class.apply_variable_time_shift``, which holds it constant. Both take
+    one :math:`(N_t, N_f)` grid and one :math:`(N_t,)` delay, so the source and link axes are flattened
     together and the grids are swept one at a time.
 
     The sweep is a python loop, which unrolls into the graph. That is worth
@@ -794,7 +695,7 @@ def apply_batch_shift(wdm_class,
     g_{nm}(t+\delta)\rangle`, so passing :math:`\delta_n` samples the wave at
     :math:`t + \delta_n` - the window centre.
 
-    How accurate the shift is depends on whether the delay varies. A constant
+    How accurate the zeroth-order shift is depends on whether the delay varies. A constant
     delay is shifted essentially exactly: at :math:`L=25` a shifted tone
     matches the transform of the exactly shifted signal to a mismatch of
     :math:`10^{-11}` on a band centre and :math:`6\times10^{-8}` halfway
@@ -812,11 +713,7 @@ def apply_batch_shift(wdm_class,
     frequencies, higher SNR or a coarser :math:`\Delta T` can be expected to
     cross it.
 
-    Removing it needs a first-order term in the delay's rate inside the
-    shift, with filter tables of its own, and that is not implemented.
-    Evaluating each lag at the delay midway between its two rows was tried
-    and rejected: it halves the off-bin error and makes tones on a band centre
-    hundreds of times worse.
+    Passing ``delay_rate`` removes the part linear in the delay's rate.
 
     The shift wraps periodically at the ends of the record rather than running
     off it. Pixel row :math:`n` reads rows :math:`n-L \ldots n+L`, the kernel
@@ -840,11 +737,14 @@ def apply_batch_shift(wdm_class,
     wdm_class : WDM.WDM_transform
         The transform supplying ``apply_variable_time_shift``.
     filter_tables : jnp.ndarray
-        Time-delay filter tables, shape=(2, 2L+1, num_interp_points).
+        Time-delay filter tables, shape=(6, 2L+1, num_interp_points).
     wavelet_coefficients : jnp.ndarray
         Unshifted coefficients. Array shape=(batch, num_links, Nt, Nf).
     time_shift : jnp.ndarray
         Delay per pixel row, in seconds. Array shape=(batch, num_links, Nt).
+    delay_rate : jnp.ndarray
+        Time derivative of ``time_shift`` at each row, dimensionless. Same
+        shape. Optional.
 
     Returns
     -------
@@ -858,14 +758,100 @@ def apply_batch_shift(wdm_class,
         num_grids, num_times, num_freqs)
     delta = time_shift.reshape(num_grids, num_times)
 
-    shifted = jnp.stack([
-        wdm_class.apply_variable_time_shift(
-            filter_tables, coefficients[grid], delta[grid],
-        )
-        for grid in range(num_grids)
-    ])
+    if delay_rate is None:
+        shifted = jnp.stack([
+            wdm_class.apply_variable_time_shift(
+                filter_tables, coefficients[grid], delta[grid],
+            )
+            for grid in range(num_grids)
+        ])
+    else:
+        delta_dot = delay_rate.reshape(num_grids, num_times)
+        shifted = jnp.stack([
+            wdm_class.apply_variable_time_shift_first(
+                filter_tables, coefficients[grid], delta[grid], delta_dot[grid],
+            )
+            for grid in range(num_grids)
+        ])
 
     return shifted.reshape(batch_size, num_links, num_times, num_freqs)
+
+
+def compute_landed_quantities(theta,
+                              phi,
+                              light_travel_time,
+                              link_direction,
+                              receiver_position,
+                              row_spacing,
+                              constellation_centre = None):
+    r"""
+    The delay of each link, and its detector quantities at the landing times.
+
+    For a waveform given at the solar-system barycentre these are
+    :math:`\delta_n` and the quantities at :math:`t_n-\delta_n`.
+
+    A LISA-centric waveform, :math:`h_R(t)=h(t+\delta_R(t))` with
+    :math:`\delta_R=\hat{n}\cdot x_c/c` the Roemer delay of the constellation
+    centre, already carries most of that delay. What is left to apply is
+
+    .. math::
+
+        \delta^{\rm res}_n = \frac{\delta_n-\delta_R(t_n)}
+                                  {1+\dot{\delta}_R(t_n)} ,
+
+    which replaces :math:`\delta_n` throughout. The frequencies of
+    :math:`h_R` are those of :math:`h` times :math:`1+\dot{\delta}_R`, so the
+    width entering :math:`\mathrm{sinc}(f\tau)` becomes
+    :math:`\tau_{sr}/(1+\dot{\delta}_R)`.
+
+    Parameters
+    ----------
+    theta, phi : jnp.ndarray
+        Source direction angles, in radians. Array shape=(batch,).
+    light_travel_time : jnp.ndarray
+        :math:`\ell_{sr}(t_n)`, in seconds. Array shape=(num_links, Nt).
+    link_direction : jnp.ndarray
+        :math:`\hat{r}_{sr}(t_n)`. Array shape=(num_links, Nt, 3).
+    receiver_position : jnp.ndarray
+        :math:`x_r(t_n)`, in metres. Array shape=(num_links, Nt, 3).
+    row_spacing : float
+        :math:`\Delta T`, in seconds.
+    constellation_centre : None or jnp.ndarray
+        :math:`x_c(t_n)`, in metres, shape=(Nt, 3), when the waveform is
+        LISA-centric; ``None`` when it is given at the barycentre. Optional.
+
+    Returns
+    -------
+    time_shift : jnp.ndarray
+        The delay left to apply, in seconds.
+        Array shape=(batch, num_links, Nt).
+    landed : jnp.ndarray
+        :math:`\ell_{sr}`, :math:`F^+`, :math:`F^\times` and
+        :math:`\tau_{sr}`, the last rescaled as above, at the landing times.
+        Array shape=(4, batch, num_links, Nt).
+    """
+    projection_plus, projection_cross, tau, source_direction = (
+        compute_angular_geometry_wdm(
+            theta, phi, light_travel_time, link_direction,
+        )
+    )
+
+    time_shift = compute_time_shifts(source_direction, receiver_position, tau)
+
+    if constellation_centre is not None:
+        roemer = compute_roemer_delay(source_direction, constellation_centre)
+        stretch = 1.0 + jnp.gradient(roemer, row_spacing, axis=-1)
+        time_shift = ((time_shift - roemer[:, jnp.newaxis])
+                      / stretch[:, jnp.newaxis])
+        tau = tau / stretch[:, jnp.newaxis]
+
+    landed = evaluate_at_landing_times(
+        jnp.stack(jnp.broadcast_arrays(
+            light_travel_time, projection_plus, projection_cross, tau,
+        )),
+        time_shift, row_spacing,
+    )
+    return time_shift, landed
 
 
 @partial(jax.jit, static_argnames=("wdm_class",))
@@ -878,11 +864,15 @@ def one_arm_response_wdm(wdm_class,
                          light_travel_time,
                          link_direction,
                          receiver_position,
-                         wavelet_freqs):
+                         wavelet_freqs,
+                         constellation_centre = None):
     r"""
-    One-arm response in the wavelet domain, for every link and source.
+    Zeroth-order one-arm response in the wavelet domain, for every link and
+    source.
 
-    This is the production path. Where ``one_arm_time_domain_chunk`` evaluates
+    The delay is held constant across each row, and the detector amplitudes
+    across each pixel; ``one_arm_response_wdm_first`` follows both to first
+    order. Where ``time_domain.one_arm_time_domain_chunk`` evaluates
     the retarded-phase integral node by node, this evaluates it once per pixel
     in closed form and then moves the result to the retarded phase with the
     WDM time-shift operator, which is what makes it fast enough for a
@@ -923,7 +913,7 @@ def one_arm_response_wdm(wdm_class,
         The transform supplying ``apply_variable_time_shift``. Static under
         ``jit``.
     filter_tables : jnp.ndarray
-        Time-delay filter tables, shape=(2, 2L+1, num_interp_points).
+        Time-delay filter tables, shape=(6, 2L+1, num_interp_points).
     wavelet_plus : jnp.ndarray
         Wavelet coefficients of :math:`h_+`. Array shape=(batch, Nt, Nf).
     wavelet_cross : jnp.ndarray
@@ -938,6 +928,9 @@ def one_arm_response_wdm(wdm_class,
         :math:`x_r(t_n)`, in metres. Array shape=(num_links, Nt, 3).
     wavelet_freqs : jnp.ndarray
         Pixel centre frequencies :math:`f_m`, in hertz. Array shape=(Nf,).
+    constellation_centre : None or jnp.ndarray
+        Given when the waveform is LISA-centric; see
+        ``compute_landed_quantities``. Optional.
 
     Returns
     -------
@@ -945,19 +938,9 @@ def one_arm_response_wdm(wdm_class,
         Link delay fluctuations :math:`\delta \ell_{sr}`, in seconds, as
         wavelet coefficients. Array shape=(batch, num_links, Nt, Nf).
     """
-    projection_plus, projection_cross, tau, source_direction = (
-        compute_angular_geometry_wdm(
-            theta, phi, light_travel_time, link_direction,
-        )
-    )
-
-    time_shift = compute_time_shifts(source_direction, receiver_position, tau)
-
-    landed = evaluate_at_landing_times(
-        jnp.stack(jnp.broadcast_arrays(
-            light_travel_time, projection_plus, projection_cross, tau,
-        )),
-        time_shift, wdm_class.dT,
+    time_shift, landed = compute_landed_quantities(
+        theta, phi, light_travel_time, link_direction, receiver_position,
+        wdm_class.dT, constellation_centre,
     )
 
     amplitude_plus, amplitude_cross = compute_detector_amplitudes(
@@ -970,6 +953,113 @@ def one_arm_response_wdm(wdm_class,
     return apply_batch_shift(
         wdm_class, filter_tables, unshifted, time_shift,
     )
+
+
+def one_arm_response_wdm_first(wdm_class,
+                               filter_tables,
+                               zero_delay_weights,
+                               wavelet_plus,
+                               wavelet_cross,
+                               theta,
+                               phi,
+                               light_travel_time,
+                               link_direction,
+                               receiver_position,
+                               wavelet_freqs,
+                               constellation_centre = None):
+    r"""
+    First-order one-arm response in the wavelet domain, for every link and
+    source.
+
+    The response of ``one_arm_response_wdm`` with the three quantities it holds
+    constant followed to first order:
+
+    - the detector amplitudes in time across a row, and in frequency across a
+      band, in ``compute_corrected_link_grids``;
+    - the delay across a row, in ``wdm_class.apply_variable_time_shift_first``.
+
+    The lag sums behind the amplitude corrections do not depend on the link,
+    so they are taken once per polarisation.
+
+    The sums, the link grids and each shift are separate jitted calls, and this
+    function is not jitted itself. In one graph XLA:CPU evaluates the earlier
+    stages again inside the later ones, which at :math:`N_t=2048`,
+    :math:`N_f=1024` and six links makes the call a third slower and its
+    compilation several times longer. Wrapping it in ``jax.jit`` brings that
+    back.
+
+    Parameters
+    ----------
+    zero_delay_weights : jnp.ndarray
+        From ``build_zero_delay_weights``. The other parameters are those of
+        ``one_arm_response_wdm``.
+
+    Returns
+    -------
+    response : jnp.ndarray
+        Link delay fluctuations :math:`\delta \ell_{sr}`, in seconds, as
+        wavelet coefficients. Array shape=(batch, num_links, Nt, Nf).
+    """
+    def with_offsets(coefficients):
+        sums = [zero_delay_sums(zero_delay_weights, grid)
+                for grid in coefficients]
+        time_offset, freq_offset = zip(*sums)
+        return coefficients, jnp.stack(time_offset), jnp.stack(freq_offset)
+
+    unshifted, time_shift, delay_rate = prepare_first_order_links(
+        with_offsets(wavelet_plus), with_offsets(wavelet_cross),
+        theta, phi, light_travel_time, link_direction, receiver_position,
+        wavelet_freqs, wdm_class.dT, constellation_centre,
+    )
+
+    return apply_batch_shift(
+        wdm_class, filter_tables, unshifted, time_shift, delay_rate=delay_rate,
+    )
+
+
+@jax.jit
+def prepare_first_order_links(plus,
+                              cross,
+                              theta,
+                              phi,
+                              light_travel_time,
+                              link_direction,
+                              receiver_position,
+                              wavelet_freqs,
+                              row_spacing,
+                              constellation_centre = None):
+    r"""
+    Everything the first-order shift of each link needs.
+
+    Parameters
+    ----------
+    plus, cross : tuple of jnp.ndarray
+        Coefficients of each polarisation and their two offsets, as in
+        ``compute_corrected_link_grids``. The other parameters are those of
+        ``compute_landed_quantities``, and ``wavelet_freqs`` the pixel centre
+        frequencies, in hertz.
+
+    Returns
+    -------
+    unshifted : jnp.ndarray
+        From ``compute_corrected_link_grids``.
+        Array shape=(batch, num_links, Nt, Nf).
+    time_shift : jnp.ndarray
+        :math:`\delta_n`, in seconds. Array shape=(batch, num_links, Nt).
+    delay_rate : jnp.ndarray
+        :math:`\dot{\delta}_n`, dimensionless. Same shape.
+    """
+    time_shift, landed = compute_landed_quantities(
+        theta, phi, light_travel_time, link_direction, receiver_position,
+        row_spacing, constellation_centre,
+    )
+
+    unshifted = compute_corrected_link_grids(
+        landed, row_spacing, wavelet_freqs, plus, cross,
+    )
+
+    return (unshifted, time_shift,
+            jnp.gradient(time_shift, row_spacing, axis=-1))
 
 
 def broadcast_sources(wdm_class,
@@ -1055,264 +1145,6 @@ def broadcast_sources(wdm_class,
         jnp.broadcast_to(phi, batch_shape).reshape(batch_size),
         batch_shape,
     )
-
-
-@partial(jax.jit, static_argnames=("num_integral_points", "num_taps"))
-def one_arm_time_domain_chunk(h_plus,
-                              h_cross,
-                              theta,
-                              phi,
-                              light_travel_time,
-                              link_direction,
-                              receiver_position,
-                              sender_position,
-                              chunk_times,
-                              waveform_step : float,
-                              num_integral_points : int = 12,
-                              num_taps : int = 12):
-    r"""
-    One-arm time-domain response for one block of reception times.
-
-    This is the time-domain formulation, evaluated directly rather than through
-    the WDM filter tables. The fractional frequency shift accumulated along a
-    directed link is the wave averaged over the null geodesic that connects
-    emission to reception, so the link delay fluctuation is
-
-    .. math::
-
-        \delta \ell_{sr}(t) =
-            \frac{1}{2\left(1 - \hat{\Omega}\cdot\hat{r}_{sr}\right)}
-            \int_{\xi_s}^{\xi_r}
-                \left[ F^+ h_+(\xi) + F^\times h_\times(\xi) \right]
-            \mathrm{d}\xi ,
-
-    with the retarded wave phase evaluated at the two endpoints,
-
-    .. math::
-
-        \xi_r = t - \hat{\Omega}\cdot x_r(t)/c , \qquad
-        \xi_s = t - \ell_{sr}(t) - \hat{\Omega}\cdot x_s(t-\ell_{sr})/c .
-
-    Both endpoints come from their definitions, using the sender and receiver
-    positions the geometry solve produced. The wavelet path stores receiver
-    positions only, and reaches the same window width through
-    :math:`\tau_{sr} = \ell_{sr}(1 + \hat{n}\cdot\hat{r}_{sr})`.
-
-    The prefactor stays an explicit ratio rather than folding into
-    :math:`\ell_{sr}/2` by the same identity. It is regular as written, the
-    window closing at the same rate as the denominator; only an exact float
-    equality :math:`\hat{\Omega}\cdot\hat{r}_{sr} = 1` gives :math:`0/0`,
-    and that direction is genuinely singular in this model.
-
-    Two independent errors enter and neither knob repairs the other: the
-    quadrature, set by the node count :math:`P`, and the interpolation, which
-    falls as :math:`(2\pi f \delta t)^{n-1}` with the stencil width :math:`n`.
-    The quadrature is Gauss-Legendre, so on this smooth integrand its error
-    falls exponentially in :math:`P` once :math:`P` exceeds about half the
-    phase :math:`2\pi f W` swept across the window :math:`W`. That phase is
-    at most about 10 radians (0.1 Hz on a link with
-    :math:`1 - \hat{\Omega}\cdot\hat{r}_{sr} = 2`), and twelve nodes leave
-    the quadrature at :math:`10^{-13}` there and at rounding level below,
-    where a trapezoidal rule needs thousands of nodes to reach
-    :math:`10^{-6}`. The
-    interpolation matters more than it looks, because the window is *narrower
-    than the sample spacing* - 1.63 intervals at LISA's 8.3 s arm and 5 s
-    cadence - so every node is a sub-sample reconstruction rather than a
-    lookup. With the quadrature converged it is the term left, so
-    ``num_taps`` is the one worth tuning; see ``interpolate_uniform_grid``.
-    The wavelet path meets the same difficulty and answers it through its
-    filter tables instead.
-
-    The mean is a Gauss-Legendre rule on ``num_integral_points`` nodes across
-    the window, accumulated in a ``jax.lax.fori_loop`` rather than
-    materialised, so peak memory is one ``(batch, links, chunk)`` array per
-    node and *not* ``num_integral_points`` times that. The node count
-    therefore costs time and not memory.
-
-    Parameters
-    ----------
-    h_plus : jnp.ndarray
-        Plus polarisation sampled on the waveform grid.
-        Array shape=(batch, num_samples).
-    h_cross : jnp.ndarray
-        Cross polarisation sampled on the waveform grid.
-        Array shape=(batch, num_samples).
-    theta, phi : jnp.ndarray
-        Source direction angles, in radians. Array shape=(batch,).
-    light_travel_time : jnp.ndarray
-        Light-travel time :math:`\ell_{sr}`, in seconds, on this block of
-        reception times. Array shape=(num_links, chunk).
-    link_direction : jnp.ndarray
-        Unit vectors :math:`\hat{r}_{sr}` on this block.
-        Array shape=(num_links, chunk, 3).
-    receiver_position : jnp.ndarray
-        Receiver positions :math:`x_r`, in metres, on this block.
-        Array shape=(num_links, chunk, 3).
-    sender_position : jnp.ndarray
-        Sender positions :math:`x_s` at emission time, in metres, on this
-        block. Array shape=(num_links, chunk, 3).
-    chunk_times : jnp.ndarray
-        Reception times of this block, as offsets from waveform sample zero,
-        in seconds. Array shape=(chunk,).
-    waveform_step : float
-        Waveform sample spacing, in seconds.
-    num_integral_points : int
-        Number of Gauss-Legendre nodes per link integral, at least one.
-        Static under ``jit``. Optional.
-    num_taps : int
-        Stencil width for the waveform interpolation, even and at least two.
-        Static under ``jit``. Optional.
-    Returns
-    -------
-    response : jnp.ndarray
-        Link delay fluctuation :math:`\delta \ell_{sr}`, in seconds.
-        Array shape=(batch, num_links, chunk).
-    """
-    projection_plus, projection_cross, xi_receive, tau, \
-        omega_dot_direction = compute_angular_geometry_td(
-            theta, phi, light_travel_time, link_direction, receiver_position,
-            sender_position, chunk_times,
-        )
-
-    batch_size, num_links, chunk_size = tau.shape
-    flat_shape = (batch_size, num_links * chunk_size)
-
-    # Gauss-Legendre on [-1, 1], mapped to fractions of the window on [0, 1]
-    # with weights summing to one. Tabulated at trace time: the node count is
-    # static, so these are compile-time constants.
-    unit_nodes, unit_weights = np.polynomial.legendre.leggauss(
-        num_integral_points)
-    node_fractions = jnp.asarray(0.5 * (unit_nodes + 1.0))
-    node_weights = jnp.asarray(0.5 * unit_weights)
-
-    def accumulate(node, carry):
-        r"""Add one Gauss-Legendre node to the running plus/cross means."""
-        total_plus, total_cross = carry
-
-        # xi runs from the emission endpoint up to the reception endpoint.
-        offset = tau * (1.0 - node_fractions[node])
-        query = (xi_receive - offset).reshape(flat_shape)
-
-        weight = node_weights[node]
-
-        # The waveform grid starts at zero because the caller hands this
-        # kernel offsets from sample zero, never absolute times.
-        sampled_plus = interpolate_uniform_grid(
-            h_plus, 0.0, waveform_step, query, num_taps,
-        )
-        sampled_cross = interpolate_uniform_grid(
-            h_cross, 0.0, waveform_step, query, num_taps,
-        )
-
-        return (
-            total_plus + weight * sampled_plus.reshape(tau.shape),
-            total_cross + weight * sampled_cross.reshape(tau.shape),
-        )
-
-    mean_plus, mean_cross = jax.lax.fori_loop(
-        0,
-        num_integral_points,
-        accumulate,
-        (jnp.zeros_like(tau), jnp.zeros_like(tau)),
-    )
-
-    return 0.5 * tau / (1.0 - omega_dot_direction) * (
-        projection_plus * mean_plus + projection_cross * mean_cross
-    )
-
-
-def one_arm_time_domain_blocked(orbits,
-                                links,
-                                t0 : float,
-                                dt : float,
-                                num_samples : int,
-                                chunk_size : int,
-                                h_plus,
-                                h_cross,
-                                theta,
-                                phi,
-                                num_integral_points : int = 12,
-                                num_taps : int = 12):
-    r"""
-    Drive ``one_arm_time_domain_chunk`` over the reception grid in blocks.
-
-    The kernel is jitted and the geometry solve is not, so the two meet here:
-    each block has its geometry built on the host and is then handed to the
-    device in one call. Blocking is what makes the path runnable at all - see
-    ``utils.resolve_time_chunk_size`` for the arithmetic - and the result does
-    not depend on the block length.
-
-    Blocks are padded to a fixed length by repeating the last reception time,
-    so the kernel sees one shape and compiles once. The padded tail is
-    discarded on the way out.
-
-    Parameters
-    ----------
-    orbits : lisaorbits.Orbits
-        Orbit provider exposing ``compute_position(t, sc=[...])``.
-    links : tuple
-        Directed links as ``(sender, receiver)`` pairs, in output order.
-    t0 : float
-        Time of sample zero, in seconds.
-    dt : float
-        Sample cadence, in seconds.
-    num_samples : int
-        Length of the reception grid, :math:`N`.
-    chunk_size : int
-        Block length in samples.
-    h_plus, h_cross : jnp.ndarray
-        Polarisations on the sample grid. Array shape=(batch, N).
-    theta, phi : jnp.ndarray
-        Source direction angles, in radians. Array shape=(batch,).
-    num_integral_points : int
-        Gauss-Legendre nodes per link integral. Optional.
-    num_taps : int
-        Waveform interpolation stencil width. Optional.
-
-    Returns
-    -------
-    response : jnp.ndarray
-        Link delay fluctuations, in seconds. Array shape=(batch, num_links, N).
-    """
-    blocks = []
-
-    for start in range(0, num_samples, chunk_size):
-        stop = min(start + chunk_size, num_samples)
-
-        # The orbits need absolute time; the kernel works in offsets from the
-        # waveform's first sample, so its grid starts at zero.
-        sample_offsets = np.arange(start, stop) * dt
-        reception_times = t0 + sample_offsets
-
-        padding = chunk_size - reception_times.size
-        if padding:
-            reception_times = np.pad(
-                reception_times, (0, padding), mode="edge")
-            sample_offsets = np.pad(
-                sample_offsets, (0, padding), mode="edge")
-
-        light_travel_time, direction, receiver, sender = build_link_geometry(
-            reception_times, orbits, links, return_sender_position=True,
-        )
-
-        block = one_arm_time_domain_chunk(
-            h_plus,
-            h_cross,
-            theta,
-            phi,
-            jnp.asarray(light_travel_time),
-            jnp.asarray(direction),
-            jnp.asarray(receiver),
-            jnp.asarray(sender),
-            jnp.asarray(sample_offsets),
-            dt,
-            num_integral_points=num_integral_points,
-            num_taps=num_taps,
-        )
-
-        blocks.append(block[..., :stop - start] if padding else block)
-
-    return jnp.concatenate(blocks, axis=-1)
 
 
 def finalise_response(wdm_class,

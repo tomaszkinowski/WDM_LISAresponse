@@ -326,7 +326,7 @@ def test_wavelet_and_time_domain_tdi_agree_on_the_same_links():
         cfg.padding["pad_left"], cfg.padding["pad_right"],
     )
 
-    links = response(cfg.theta, cfg.phi, wdm.dwt(h_plus), wdm.dwt(h_cross))
+    links = response.response_ssb(cfg.theta, cfg.phi, wdm.dwt(h_plus), wdm.dwt(h_cross))
 
     from_wavelet = np.asarray(TDIgen2(response, channels=("X",))(links))[0]
 

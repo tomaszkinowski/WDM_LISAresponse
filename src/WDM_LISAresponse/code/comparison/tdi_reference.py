@@ -13,7 +13,7 @@ TDI stage alone.
 
 import numpy as np
 
-from ..lisa_response.response_sub import LTT_NUM_ITERATIONS
+from ..lisa_response.geometry import LTT_NUM_ITERATIONS
 from ..utils.utils import (
     interpolate_uniform_grid, resolve_link_index, resolve_time_chunk_size,
 )

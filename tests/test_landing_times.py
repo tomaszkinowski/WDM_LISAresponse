@@ -125,23 +125,30 @@ def test_the_delay_may_broadcast_against_the_quantities(rng):
     assert np.allclose(got[1], 2.0 * got[0], rtol=1e-14)
 
 
+@pytest.mark.parametrize("order, jitted", [
+    ("zeroth", response_sub.one_arm_response_wdm),
+    ("first", response_sub.prepare_first_order_links),
+])
 def test_the_response_builds_its_amplitudes_at_the_landing_times(
-        response, wavelet_waveform, monkeypatch):
+        order, jitted, response, wavelet_waveform, monkeypatch):
     """The wavelet response feeds the amplitudes the landed geometry.
 
     Replacing the helper with the identity must change the result, and
     replacing it with itself must not: the step is used, and used once.
     """
     theta, phi = 1.1, 2.3
-    landed = np.asarray(response.one_arm_response(theta, phi, *wavelet_waveform))
+    landed = np.asarray(response.one_arm_response(
+        theta, phi, *wavelet_waveform, order=order))
 
     monkeypatch.setattr(response_sub, "evaluate_at_landing_times",
                         lambda values, shift, spacing: values)
-    response_sub.one_arm_response_wdm.clear_cache()
-    unlanded = np.asarray(response.one_arm_response(theta, phi, *wavelet_waveform))
+    jitted.clear_cache()
+    unlanded = np.asarray(response.one_arm_response(
+        theta, phi, *wavelet_waveform, order=order))
     monkeypatch.undo()
-    response_sub.one_arm_response_wdm.clear_cache()
-    again = np.asarray(response.one_arm_response(theta, phi, *wavelet_waveform))
+    jitted.clear_cache()
+    again = np.asarray(response.one_arm_response(
+        theta, phi, *wavelet_waveform, order=order))
 
     assert not np.array_equal(landed, unlanded)
     assert np.array_equal(landed, again)

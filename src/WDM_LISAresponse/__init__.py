@@ -5,6 +5,6 @@ from .code.utils import utils
 
 from .code.waveforms import waveforms
 
-from .code.lisa_response import response, response_sub
+from .code.lisa_response import geometry, response, response_sub, time_domain
 from .code.lisa_response.response import LISAresponse
 from .code.utils.utils import Link

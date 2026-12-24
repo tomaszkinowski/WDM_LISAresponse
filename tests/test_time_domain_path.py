@@ -21,7 +21,9 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from WDM_LISAresponse.code.lisa_response import response_sub
+from WDM_LISAresponse.code.lisa_response import (
+    geometry, response_sub, time_domain,
+)
 from WDM_LISAresponse.code.lisa_response.response import LISAresponse
 from WDM_LISAresponse.code.utils.utils import Link
 
@@ -88,12 +90,12 @@ def test_the_window_width_agrees_between_the_two_paths(epoch, orbits):
     times = epoch + np.arange(32) * 80.0
     angles = (jnp.asarray([THETA]), jnp.asarray([PHI]))
 
-    ltt, direction, receiver, sender = response_sub.build_link_geometry(
+    ltt, direction, receiver, sender = geometry.build_link_geometry(
         times, orbits, (LINK,), return_sender_position=True)
 
     _, _, from_identity, _ = response_sub.compute_angular_geometry_wdm(
         *angles, jnp.asarray(ltt), jnp.asarray(direction))
-    _, _, _, from_endpoints, _ = response_sub.compute_angular_geometry_td(
+    _, _, _, from_endpoints, _ = time_domain.compute_angular_geometry_td(
         *angles, jnp.asarray(ltt), jnp.asarray(direction),
         jnp.asarray(receiver), jnp.asarray(sender), jnp.asarray(times))
 
@@ -111,11 +113,11 @@ def test_the_agreement_does_not_degrade_with_the_epoch(orbits):
     def disagreement(epoch):
         times = epoch + np.arange(32) * 80.0
         angles = (jnp.asarray([THETA]), jnp.asarray([PHI]))
-        ltt, direction, receiver, sender = response_sub.build_link_geometry(
+        ltt, direction, receiver, sender = geometry.build_link_geometry(
             times, orbits, (LINK,), return_sender_position=True)
         _, _, identity, _ = response_sub.compute_angular_geometry_wdm(
             *angles, jnp.asarray(ltt), jnp.asarray(direction))
-        _, _, _, endpoints, _ = response_sub.compute_angular_geometry_td(
+        _, _, _, endpoints, _ = time_domain.compute_angular_geometry_td(
             *angles, jnp.asarray(ltt), jnp.asarray(direction),
             jnp.asarray(receiver), jnp.asarray(sender), jnp.asarray(times))
         return float(jnp.abs(identity - endpoints).max())
@@ -228,8 +230,9 @@ def test_time_domain_response_matches_the_monochromatic_closed_form():
     from scipy.signal.windows import tukey
 
     from WDM_LISAresponse.code.comparison import config
-    from WDM_LISAresponse.code.lisa_response.response_sub import (
-        build_link_geometry, compute_angular_geometry_td,
+    from WDM_LISAresponse.code.lisa_response.geometry import build_link_geometry
+    from WDM_LISAresponse.code.lisa_response.time_domain import (
+        compute_angular_geometry_td,
     )
     from WDM_LISAresponse.code.waveforms.waveforms import (
         generate_waveform_galactic_binary,

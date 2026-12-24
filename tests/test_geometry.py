@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from lisaconstants import c
 
-from WDM_LISAresponse.code.lisa_response.response_sub import (
+from WDM_LISAresponse.code.lisa_response.geometry import (
     build_link_geometry,
     link_direction,
     solve_light_travel_time,

@@ -235,9 +235,9 @@ def test_the_geometry_is_stored_per_link_on_the_wavelet_grid(response):
 
 
 def test_the_filter_tables_are_sized_by_the_lag_and_the_stencil(response):
-    """Two tables, 2L+1 lags, and one column per interpolation point."""
+    """Six tables, 2L+1 lags, and one column per interpolation point."""
     assert response.filter_tables.shape == (
-        2, 2 * MAX_LAG_L + 1, response.num_interp_points)
+        6, 2 * MAX_LAG_L + 1, response.num_interp_points)
 
 
 def test_the_link_convention_is_stored_as_links(response):

@@ -56,9 +56,9 @@ def _run(orbits, max_lag_L, extra_rows):
         dt=DT, Nf=NF, N=plan["target_length"], q=Q)
     response = LISAresponse(transform, orbits, t0=float(times[0]),
                             max_lag_L=MAX_LAG_L)
-    grid = response(THETA, PHI,
-                    transform.dwt(jnp.asarray(h_plus)),
-                    transform.dwt(jnp.asarray(h_cross)))
+    grid = response.response_ssb(THETA, PHI,
+                                 transform.dwt(jnp.asarray(h_plus)),
+                                 transform.dwt(jnp.asarray(h_cross)))
 
     return np.asarray(apply_wdm_cut(grid, wdm_cut_info(plan))), plan
 
