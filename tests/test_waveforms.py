@@ -13,6 +13,7 @@ parameters go out in the right order.
 import numpy as np
 import pytest
 
+from WDM_LISAresponse.code.utils.utils import apply_zero_padding
 from WDM_LISAresponse.code.waveforms import waveforms
 
 DT = 5.0
@@ -24,7 +25,7 @@ def _monochromatic(**overrides):
     """Generate a monochromatic waveform with sensible defaults."""
     call = dict(
         waveform_model="monochromatic",
-        t0=T0,
+        t_signal=T0,
         dt=DT,
         N=N,
         model_kwargs=dict(A_plus=1.0, A_cross=0.5, f=5.0e-3, phi_0=0.3),
@@ -88,7 +89,7 @@ def test_linear_freq_starts_and_ends_at_the_requested_frequencies():
     """
     f_start, f_end = 2.0e-3, 2.0e-2
     times, h_plus, _ = waveforms.generate_windowed_waveform(
-        "linear_freq", t0=T0, dt=DT, N=N,
+        "linear_freq", t_signal=T0, dt=DT, N=N,
         model_kwargs=dict(A_plus=1.0, A_cross=0.0,
                           f_start=f_start, f_end=f_end, phi_0=0.0))
 
@@ -105,7 +106,7 @@ def test_linear_freq_starts_and_ends_at_the_requested_frequencies():
 def test_linear_freq_reduces_to_monochromatic_when_the_ends_agree():
     """A sweep with no sweep is a fixed-frequency sinusoid."""
     _, chirped, _ = waveforms.generate_windowed_waveform(
-        "linear_freq", t0=T0, dt=DT, N=N,
+        "linear_freq", t_signal=T0, dt=DT, N=N,
         model_kwargs=dict(A_plus=1.0, A_cross=0.5,
                           f_start=5.0e-3, f_end=5.0e-3, phi_0=0.3))
     _, flat, _ = _monochromatic()
@@ -352,3 +353,101 @@ def test_non_uniform_times_raise():
         waveforms.generate_waveform_emri(
             times=times, td_gen=RecordingGenerator(400),
             theta=0.7, phi=0.8, **EMRI_PARAMETERS)
+
+
+# ------------------------------------------- output on a grid, in either frame
+
+SAMPLES = 2048
+START = 3.15e7
+
+MODELS = {
+    "monochromatic": dict(A_plus=1.0, A_cross=0.6, f=5e-3, phi_0=0.3),
+    "linear_freq": dict(A_plus=1.0, A_cross=0.6, f_start=3e-3, f_end=9e-3,
+                        phi_0=0.3),
+    "galactic_binary": dict(amp=1.0, f=5e-3, fdot=1e-9, iota=0.4, phi0=0.3,
+                            psi=0.7),
+}
+TAPER = dict(window_function="tukey", window_kwargs=dict(alpha=0.2))
+
+
+def _sampled_tone(*args, T, dt, **kwargs):
+    """An EMRI generator that returns a tone, whose value is known anywhere."""
+    phase = 2.0 * np.pi * 5e-3 * np.arange(SAMPLES) * dt
+    return [np.cos(phase), np.sin(phase)]
+
+
+@pytest.mark.parametrize("model", MODELS)
+@pytest.mark.parametrize("delay", [None, np.zeros(SAMPLES + 128)])
+@pytest.mark.parametrize("taper", [{}, TAPER])
+def test_generating_on_a_padded_grid_is_generating_then_padding(
+        model, delay, taper):
+    """Both routes to a padded record agree, and delta_R = 0 is barycentric."""
+    source = dict(N=SAMPLES, model_kwargs=MODELS[model], **taper)
+    padded = apply_zero_padding(
+        *waveforms.generate_windowed_waveform(model, START, DT, **source),
+        64, 64)
+
+    got = waveforms.generate_windowed_waveform(
+        model, START, DT, times=padded[0], roemer_delay=delay, **source)
+
+    assert np.array_equal(got[0], padded[0])
+    assert np.allclose(got[1:], padded[1:], rtol=0, atol=1e-8)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_a_whole_sample_delay_shifts_the_record(model):
+    """delta_R > 0 reads the source later, taper and phase origin included.
+
+    A delay of a whole number of samples makes the expected output the
+    barycentric record itself, moved: a phase origin or taper taken from the
+    warped times instead of from the record would show here.
+    """
+    _, *record = waveforms.generate_windowed_waveform(
+        model, START, DT, N=SAMPLES, model_kwargs=MODELS[model], **TAPER)
+    times = START + np.arange(-64, SAMPLES + 64) * DT
+
+    for shift in (40, -40):
+        _, *got = waveforms.generate_windowed_waveform(
+            model, START, DT, N=SAMPLES, model_kwargs=MODELS[model],
+            times=times, roemer_delay=np.full(times.size, shift * DT), **TAPER)
+        for polarisation, expected in zip(got, record):
+            moved = np.roll(np.pad(expected, 64), -shift)
+            assert np.allclose(polarisation, moved, rtol=0, atol=1e-8)
+
+
+def test_an_emri_is_interpolated_to_the_warped_times():
+    """A sampled model matches the same source evaluated exactly."""
+    times = START + np.arange(-64, SAMPLES + 64) * DT
+    delay = 180.0 * np.sin(np.arange(times.size) / 300.0)
+    _, *got = waveforms.generate_windowed_waveform(
+        "emri", START, DT, N=SAMPLES, times=times, roemer_delay=delay,
+        model_kwargs=dict(td_gen=_sampled_tone, theta=0.7, phi=0.8,
+                          **EMRI_PARAMETERS), **TAPER)
+
+    at = times + delay
+    window = waveforms.tukey_at(at, START, START + (SAMPLES - 1) * DT, 0.2)
+    phase = 2.0 * np.pi * 5e-3 * (at - START)
+    assert np.allclose(got[0], window * np.cos(phase), rtol=0, atol=1e-8)
+    assert np.allclose(got[1], window * np.sin(phase), rtol=0, atol=1e-8)
+
+
+@pytest.mark.parametrize("alpha", [0.0, 0.05, 0.3, 1.0])
+def test_the_window_at_the_samples_is_the_sampled_window(alpha):
+    """``tukey_at`` and ``apply_tukey_window`` are one window."""
+    ones = np.ones(501)
+    sampled, _ = waveforms.apply_tukey_window(ones, ones, alpha)
+
+    got = waveforms.tukey_at(np.arange(501.0), 0.0, 500.0, alpha)
+
+    assert np.allclose(got, sampled, rtol=0, atol=1e-12)
+    assert np.all(waveforms.tukey_at(np.array([-1.0, 501.0]), 0.0, 500.0,
+                                     alpha) == 0.0)
+
+
+def test_a_roemer_delay_without_times_raises():
+    """The unpadded samples would cut off part of a LISA-centric signal."""
+    with pytest.raises(ValueError, match="needs times"):
+        waveforms.generate_windowed_waveform(
+            "monochromatic", START, DT, N=SAMPLES,
+            model_kwargs=MODELS["monochromatic"],
+            roemer_delay=np.zeros(SAMPLES))

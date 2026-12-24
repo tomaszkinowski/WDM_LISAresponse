@@ -326,7 +326,7 @@ class ComparisonConfig:
 
         _, h_plus, h_cross = generate_windowed_waveform(
             "galactic_binary",
-            t0=float(self.signal_times[0]),
+            t_signal=float(self.signal_times[0]),
             dt=self.dt,
             N=self.n_signal,
             model_kwargs=model_kwargs,

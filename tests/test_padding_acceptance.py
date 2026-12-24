@@ -42,7 +42,7 @@ def _run(orbits, max_lag_L, extra_rows):
     each back to the rows the signal occupies is what makes them comparable.
     """
     times, h_plus, h_cross = waveforms.generate_windowed_waveform(
-        "monochromatic", t0=T0, dt=DT, N=SIGNAL_SAMPLES,
+        "monochromatic", t_signal=T0, dt=DT, N=SIGNAL_SAMPLES,
         model_kwargs=dict(A_plus=1.0, A_cross=0.6, f=0.031, phi_0=0.3),
         window_function="tukey", window_kwargs=dict(alpha=0.1))
 

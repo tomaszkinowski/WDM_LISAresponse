@@ -118,7 +118,7 @@ class LISAresponse:
            orbits_class,
            t0 : float = 0.,
            max_lag_L : int = 25,
-           num_interp_points : int = 16,
+           num_interp_points : int = 128,
            link_convention : tuple = DEFAULT_DIRECTED_LINKS,
            ) -> None:
         r"""
@@ -146,7 +146,11 @@ class LISAresponse:
             :math:`0 < L < N_t`. Optional.
         num_interp_points : int
             Number of interpolation points across
-            :math:`-\Delta T/2 \leq \delta \leq \Delta T/2`. Optional.
+            :math:`-\Delta T/2 \leq \delta \leq \Delta T/2`. The tables are
+            read by linear interpolation, whose error falls as the square of
+            this. At 128 it is below the first-order model's own error for a
+            barycentric waveform; at 16 it is what limits it. Only the size of
+            the tables grows with it, not the runtime. Optional.
         link_convention : tuple
             Directed links as ``Link(sender, receiver)`` pairs, each drawn
             from :math:`\{1,2,3\}` with :math:`s \neq r`. Plain

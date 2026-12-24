@@ -2,14 +2,18 @@
 
 Padding lives in ``utils.utils`` and is applied by the caller: it is a
 property of the grid the record will be analysed on, not of the waveform, and
-the two response paths need different amounts of it. Use ``utils.pad_for_wdm``
-for the wavelet path and ``utils.apply_zero_padding`` for the time-domain one.
+the two response paths need different amounts of it. Plan it with
+``utils.wdm_padding_info``; then either pad the record with
+``utils.apply_zero_padding``, or generate it on the padded grid directly with
+the ``times`` argument of ``generate_windowed_waveform``.
 """
 
 import numpy as np
 from scipy.signal.windows import tukey
 from lisaconstants import SIDEREALYEAR_J2000DAY
 from typing import Dict, Optional, Any
+
+from ..utils.utils import interpolate_uniform_grid
 
 # Sidereal year in seconds. Matches ``few.utils.constants.YRSID_SI`` to within
 # one ULP, so FEW stays an optional dependency (the ``emri`` extra): EMRI
@@ -54,7 +58,7 @@ def _get_window_functions():
 
 def generate_windowed_waveform(
     waveform_model: str,
-    t0: float,
+    t_signal: float,
     dt: float,
     T_obs: Optional[float] = None,
     N: Optional[int] = None,
@@ -62,24 +66,51 @@ def generate_windowed_waveform(
     model_kwargs: Optional[Dict[str, Any]] = None,
     window_function: Optional[str] = None,
     window_kwargs: Optional[Dict[str, Any]] = None,
+    times=None,
+    roemer_delay=None,
 ):
     r"""
-    Generate a waveform on a uniform grid and optionally taper it.
+    Generate a waveform, optionally tapered, in barycentric or LISA time.
 
-    Dispatches to one of the registered models, evaluates it on
-    :math:`t_k = t_0 + k \delta t`, and applies a window if asked. Nothing
-    here pads: padding belongs to the grid the record will be analysed on
-    rather than to the waveform, and the two response paths need different
-    amounts of it. Follow this with ``utils.pad_for_wdm`` for the wavelet
-    path, or ``utils.apply_zero_padding`` for the time-domain one.
+    ``t_signal``, ``dt`` and ``N`` (or ``T_obs``) describe the signal in barycentric
+    time: where it starts and ends, and with it the taper and the phase origin.
+    By default that is also the output,
+
+    .. math::
+
+        t_k = t_\mathrm{signal} + k \delta t ,
+
+    with no padding; add it with ``utils.apply_zero_padding``.
+
+    With ``times`` the same signal is returned on that grid instead, and is
+    zero wherever the grid lies outside it. Given a padded grid, such as
+    ``LISAresponse.times``, the output needs no further padding.
+
+    With ``roemer_delay`` as well, the output is LISA-centric: the tapered
+    signal as a function of time at the constellation centre,
+
+    .. math::
+
+        h_R(t) = W\left(t+\delta_R(t)\right) h\left(t+\delta_R(t)\right) ,
+
+    which is the input for ``LISAresponse`` with ``frame="lisa"``, at the sky
+    position ``roemer_delay`` was computed for. It starts and ends up to
+    :math:`|\delta_R|`, about 500 s, away from where the barycentric signal
+    does, so ``times`` should include padding.
+
+    On a given grid the analytic models are evaluated at the times needed. An
+    ``"emri"`` is generated on its own uniform grid and interpolated with
+    ``utils.interpolate_uniform_grid``; the taper is applied afterwards, so it
+    is exact for every model.
 
     Parameters
     ----------
     waveform_model : string
         Name of the waveform model to generate: ``"monochromatic"``,
         ``"linear_freq"`` or ``"emri"``.
-    t0 : float [seconds]
-        starting time for the signal
+    t_signal : float [seconds]
+        starting time for the signal. Not the start of the padded grid, which is
+        the ``t0`` of ``LISAresponse``.
     dt : float [sec]
         time step for the generated waveform
     T_obs : float [years]
@@ -93,11 +124,18 @@ def generate_windowed_waveform(
     window_kwargs : dict
         parameters of the window function application, for example ``alpha``
         for the Tukey taper
+    times : None or ndarray [seconds]
+        Absolute times of the output samples. ``None`` returns the signal's own
+        samples. Optional.
+    roemer_delay : None or ndarray [seconds]
+        :math:`\delta_R` at ``times``, from ``LISAresponse.roemer_delay``.
+        ``None`` for a barycentric waveform. Needs ``times``. Optional.
 
     Returns
     -------
     times : ndarray
-        time series generated using dt and either N, or T_obs in seconds
+        times of the output samples in seconds: ``times`` if given, otherwise
+        generated using dt and either N, or T_obs
     h_plus : ndarray
         windowed plus polarised signal, shaped like times.
     h_cross : ndarray
@@ -125,7 +163,9 @@ def generate_windowed_waveform(
     if N is None or N < 2:
         raise ValueError("At least two samples are required, so N must be >= 2.")
 
-    times = t0 + np.arange(N) * dt
+    if roemer_delay is not None and times is None:
+        raise ValueError("roemer_delay needs times, the samples it is given at.")
+
     #generate the waveform
     
     model_kwargs = {} if model_kwargs is None else dict(model_kwargs)
@@ -136,10 +176,6 @@ def generate_windowed_waveform(
     except KeyError:
         raise ValueError(f"Waveform model '{waveform_model}' is not available.")
     
-    h_plus, h_cross = model_fn(times=times, **model_kwargs)
-
-    #apply windowing and zero pad
-
     window_kwargs = {} if window_kwargs is None else dict(window_kwargs)
 
     if window_function is not None:
@@ -149,9 +185,69 @@ def generate_windowed_waveform(
         except KeyError:
             raise ValueError(f"Window function '{window_function}' is not available.")
 
+    if times is not None:
+        times = np.asarray(times)
+        signal_times = times if roemer_delay is None else times + np.asarray(roemer_delay)
+        h_plus, h_cross = _signal_at(
+            signal_times, waveform_model, model_fn, model_kwargs, t_signal, dt, N)
+        t_end = t_signal + (N - 1) * dt
+        if window_function is None:
+            window = (signal_times >= t_signal) & (signal_times <= t_end)
+        else:
+            window = tukey_at(signal_times, t_signal, t_end, **window_kwargs)
+        return times, window * h_plus, window * h_cross
+
+    times = t_signal + np.arange(N) * dt
+    h_plus, h_cross = model_fn(times=times, **model_kwargs)
+
+    #apply windowing
+    if window_function is not None:
         h_plus, h_cross = window_fn(h_plus, h_cross, **window_kwargs)
 
     return times, h_plus, h_cross
+
+
+def _signal_at(signal_times, waveform_model, model_fn, model_kwargs, t_signal, dt, N):
+    """The untapered signal of ``t_signal``, ``dt``, ``N`` at any barycentric times.
+
+    Parameters
+    ----------
+    signal_times : ndarray [seconds]
+        Barycentric times to evaluate the signal at.
+    waveform_model : string
+        Name of the model ``model_fn`` generates.
+    model_fn : callable
+        Generator from ``_get_waveform_models``.
+    model_kwargs : dict
+        Parameters of the model.
+    t_signal, dt, N : float, float, int
+        Start [seconds], time step [seconds] and number of samples.
+
+    Returns
+    -------
+    h_plus, h_cross : ndarray
+        Polarisations, shaped like signal_times. Meaningless outside the
+        signal, where the caller sets them to zero.
+    """
+    t_end = t_signal + (N - 1) * dt
+
+    if waveform_model == "emri":
+        # held to the signal's span, outside which the caller zeroes it anyway
+        inside = np.clip(signal_times, t_signal, t_end)[np.newaxis]
+        return tuple(
+            np.asarray(interpolate_uniform_grid(
+                np.asarray(h)[np.newaxis], t_signal, dt, inside, extrapolate=True))[0]
+            for h in model_fn(times=t_signal + np.arange(N) * dt, **model_kwargs))
+
+    # An argument left at None takes the model's default, which for a phase
+    # origin is read off the times: name the signal's own ends instead.
+    origins = {"galactic_binary": dict(t_ref=t_signal),
+               "linear_freq": dict(t_span=(t_signal, t_end))}
+    given = {name: value for name, value in model_kwargs.items()
+             if value is not None}
+    return model_fn(times=signal_times,
+                    **{**origins.get(waveform_model, {}), **given})
+
 
 def waveform_polarisations(A_plus, A_cross, phase):
     """
@@ -208,7 +304,8 @@ def generate_waveform_monochromatic(times, A_plus, A_cross, f, phi_0):
 
     return h_plus, h_cross
 
-def generate_waveform_linear_freq(times, A_plus, A_cross, f_start, f_end, phi_0):
+def generate_waveform_linear_freq(times, A_plus, A_cross, f_start, f_end, phi_0,
+                                  t_span=None):
     """
     Generates an input sine waveform sweeping linearly from f_start to f_end.
 
@@ -228,7 +325,10 @@ def generate_waveform_linear_freq(times, A_plus, A_cross, f_start, f_end, phi_0)
     f_end : float
         ending GW frequency [Hz]
     phi_0 : float
-        phase angle [rad]
+        phase angle at the start of the sweep [rad]
+    t_span : tuple of float [seconds]
+        absolute times at which the sweep is at f_start and at f_end.
+        Defaults to the first and last of times.
 
     Returns
     -------
@@ -241,11 +341,10 @@ def generate_waveform_linear_freq(times, A_plus, A_cross, f_start, f_end, phi_0)
     if len(times) < 2 or times[-1] == times[0]:
         raise ValueError("linear_freq waveform requires at least two distinct time samples.")
     
-    t1 = times[-1]
-    t0 = times[0]
+    t0, t1 = (times[0], times[-1]) if t_span is None else t_span
     k = (f_end - f_start) / (t1 - t0)          # Hz/s
 
-    tau = times - times[0]                           # time since start
+    tau = times - t0                                 # time since start
     phase = phi_0 + 2*np.pi*(f_start*tau + 0.5*k*tau**2)
 
     h_plus, h_cross = waveform_polarisations(A_plus, A_cross, phase)
@@ -520,6 +619,40 @@ def apply_tukey_window(h_plus, h_cross, alpha, **_):
 
     w = tukey(len(h_plus), alpha=alpha)
     return w * h_plus, w * h_cross
+
+
+def tukey_at(times, t_start, t_end, alpha):
+    r"""
+    The Tukey window of a record at arbitrary times, zero outside it.
+
+    Agrees with the window of ``apply_tukey_window`` at the record's own
+    samples, the first at ``t_start`` and the last at ``t_end``.
+
+    Parameters
+    ----------
+    times : ndarray [seconds]
+        Times at which to evaluate the window.
+    t_start, t_end : float [seconds]
+        First and last sample of the record.
+    alpha : float
+        Tukey window shape parameter in ``[0, 1]``.
+
+    Returns
+    -------
+    window : ndarray
+        The window, shaped like times.
+    """
+    if not (0.0 <= float(alpha) <= 1.0):
+        raise ValueError(f"Tukey alpha must lie in [0, 1], got {alpha}.")
+
+    # fraction of the record between each time and the nearer end
+    position = (np.asarray(times) - t_start) / (t_end - t_start)
+    from_edge = np.minimum(position, 1.0 - position)
+    if float(alpha) == 0.0:
+        return np.where(from_edge >= 0.0, 1.0, 0.0)
+
+    ramp = np.clip(2.0 * from_edge / alpha, 0.0, 1.0)
+    return 0.5 * (1.0 - np.cos(np.pi * ramp))
 
 
 def tukey_taper_samples(n_samples, alpha):

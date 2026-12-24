@@ -116,7 +116,7 @@ def test_a_compressed_dataset_is_refused(tmp_path):
 def test_a_short_waveform_comes_out_through_the_package(generator):
     """Four days of a = 0.9 EMRI, through generate_windowed_waveform."""
     _, h_plus, h_cross = waveforms.generate_windowed_waveform(
-        "emri", t0=2.0e9, dt=10.0, N=34560,
+        "emri", t_signal=2.0e9, dt=10.0, N=34560,
         model_kwargs=dict(
             td_gen=generator, m1=1.0e6, m2=10.0, a=0.9, p0=12.0, e0=0.3, x0=1.0,
             dist=1.0, theta=np.pi / 3, phi=np.pi / 6, qK=np.pi / 3, phiK=np.pi / 3,
